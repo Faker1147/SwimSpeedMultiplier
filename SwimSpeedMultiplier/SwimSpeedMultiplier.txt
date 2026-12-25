@@ -1,0 +1,370 @@
+behaviour("SwimSpeedMultiplier")
+
+-- SwimSpeedMultiplier
+-- Lets the player change their swimming speed (and optionally bots' swimming speed)
+-- through the in-game script settings page (Mutator configuration).
+--
+-- The configuration ids below must match the ids on the MutatorCotentMod component.
+
+local ID_MULTIPLIER = "swimSpeedMultiplier"
+local ID_TRANSITION = "transitionSpeed"
+local ID_AFFECT_BOTS = "affectBots"
+local ID_RELOAD_KEY = "reloadHotkey"
+local ID_SHOW_MESSAGE = "showMessage"
+
+-- Safety limits (only used if the config is missing or out of range)
+local MIN_MULTIPLIER = 0.1
+local MAX_MULTIPLIER = 10.0
+local DEFAULT_MULTIPLIER = 1.0
+local DEFAULT_TRANSITION = 6.0
+local DEFAULT_RELOAD_KEY = "f8"
+
+-- Configuration
+local configReady = false
+local multiplier = DEFAULT_MULTIPLIER
+local transitionSpeed = DEFAULT_TRANSITION
+local affectBots = false
+local reloadKey = DEFAULT_RELOAD_KEY
+local showMessage = true
+
+-- Player state
+local playerTouched = false
+local touchedPlayerActor = nil
+local savedPlayerSpeed = 1.0
+local playerWasSwimming = false
+
+-- Bot state: parallel arrays (Ravenscript arrays are 1-indexed, so ipairs works on them)
+local botActors = {}
+local botOriginalSpeed = {}
+
+local function clampNumber(value, minValue, maxValue, fallback)
+    value = tonumber(value)
+    if value == nil then
+        return fallback
+    end
+    if value ~= value then -- NaN
+        return fallback
+    end
+    if value < minValue then
+        return minValue
+    end
+    if value > maxValue then
+        return maxValue
+    end
+    return value
+end
+
+-- Reads a numeric value from the mutator configuration.
+-- Prefers the ConfigurationData API and falls back to the older Mutator methods.
+local function readNumber(config, mutator, id, isRange)
+    if config ~= nil then
+        if isRange then
+            if config.HasRange(id) then
+                return config.GetRange(id)
+            end
+            if config.HasFloat(id) then
+                return config.GetFloat(id)
+            end
+        else
+            if config.HasFloat(id) then
+                return config.GetFloat(id)
+            end
+            if config.HasRange(id) then
+                return config.GetRange(id)
+            end
+        end
+        -- A known configuration with a missing field must use our fallback.
+        -- Old getters may otherwise return zero for an undeclared id.
+        return nil
+    end
+
+    if mutator ~= nil then
+        if isRange and mutator.GetConfigurationRange ~= nil then
+            return mutator.GetConfigurationRange(id)
+        end
+        if mutator.GetConfigurationFloat ~= nil then
+            return mutator.GetConfigurationFloat(id)
+        end
+    end
+    return nil
+end
+
+local function readBool(config, mutator, id)
+    if config ~= nil then
+        if config.HasBool(id) then
+            return config.GetBool(id)
+        end
+        if config.HasString(id) then
+            local text = tostring(config.GetString(id))
+            return text == "true" or text == "True" or text == "1"
+        end
+        return nil
+    end
+    if mutator ~= nil and mutator.GetConfigurationBool ~= nil then
+        return mutator.GetConfigurationBool(id)
+    end
+    return nil
+end
+
+local function readString(config, mutator, id)
+    if config ~= nil then
+        if config.HasString(id) then
+            return config.GetString(id)
+        end
+        return nil
+    end
+    if mutator ~= nil and mutator.GetConfigurationString ~= nil then
+        return mutator.GetConfigurationString(id)
+    end
+    return nil
+end
+
+local function readConfig(beh)
+    -- The helper lives outside the behaviour table, so `self` has to be passed in.
+    local mutator = beh.script.mutator
+    local config = nil
+    if mutator ~= nil then
+        config = mutator.configuration
+    end
+
+    local rawMultiplier = readNumber(config, mutator, ID_MULTIPLIER, true)
+    multiplier = clampNumber(rawMultiplier, MIN_MULTIPLIER, MAX_MULTIPLIER, DEFAULT_MULTIPLIER)
+
+    local rawTransition = readNumber(config, mutator, ID_TRANSITION, false)
+    -- Zero disables interpolation and applies the multiplier immediately.
+    transitionSpeed = clampNumber(rawTransition, 0.0, 50.0, DEFAULT_TRANSITION)
+
+    local rawBots = readBool(config, mutator, ID_AFFECT_BOTS)
+    affectBots = rawBots == true
+
+    local rawKey = readString(config, mutator, ID_RELOAD_KEY)
+    if rawKey ~= nil then
+        -- Unity's string key names use lower case; an empty string disables the key.
+        reloadKey = string.lower(tostring(rawKey))
+    else
+        reloadKey = DEFAULT_RELOAD_KEY
+    end
+
+    local rawShow = readBool(config, mutator, ID_SHOW_MESSAGE)
+    if rawShow == nil then
+        showMessage = true
+    else
+        showMessage = rawShow == true
+    end
+
+    configReady = true
+    print("[SwimSpeedMultiplier] Config loaded: multiplier=" .. tostring(multiplier)
+        .. " transition=" .. tostring(transitionSpeed)
+        .. " affectBots=" .. tostring(affectBots))
+end
+
+local function showMultiplierMessage()
+    if showMessage then
+        Overlay.ShowMessage("[SwimSpeed] x" .. string.format("%.2f", multiplier), 1.0)
+    end
+end
+
+-- Player --------------------------------------------------------------------
+
+-- Cleanup may run after Unity has destroyed an actor. Do not abort restoration
+-- for the remaining actors if one no longer accepts a speed write.
+local function restoreActorSpeed(actor, original)
+    if actor ~= nil then
+        local ok = pcall(function() actor.speedMultiplier = original end)
+        if not ok then
+            print("[SwimSpeedMultiplier] A removed actor could not be restored.")
+        end
+    end
+end
+
+local function restorePlayer()
+    if playerTouched then
+        -- Restore the actor we changed, not a newly spawned Player.actor.
+        restoreActorSpeed(touchedPlayerActor, savedPlayerSpeed)
+    end
+    playerTouched = false
+    touchedPlayerActor = nil
+    playerWasSwimming = false
+end
+
+local function updatePlayer(dt)
+    local actor = Player.actor
+    if playerTouched and touchedPlayerActor ~= actor then
+        restorePlayer()
+    end
+    if actor == nil then
+        playerWasSwimming = false
+        return
+    end
+
+    local dead = actor.isDead == true
+    local swimming = (not dead) and (actor.isSwimming == true)
+
+    if swimming then
+        if not playerTouched then
+            -- Remember the actor's own base speed the first time we take control.
+            local base = actor.speedMultiplier
+            if base ~= nil and base > 0 then
+                savedPlayerSpeed = base
+            else
+                savedPlayerSpeed = 1.0
+            end
+            playerTouched = true
+            touchedPlayerActor = actor
+        end
+
+        if not playerWasSwimming then
+            playerWasSwimming = true
+            showMultiplierMessage()
+        end
+
+        local target = savedPlayerSpeed * multiplier
+        if transitionSpeed > 0 and dt > 0 then
+            actor.speedMultiplier = Mathf.Lerp(actor.speedMultiplier, target, Mathf.Clamp01(transitionSpeed * dt))
+        else
+            actor.speedMultiplier = target
+        end
+    else
+        if playerTouched then
+            restorePlayer()
+        end
+        playerWasSwimming = false
+        -- Keep tracking the base value while another mod (or the game) may change it.
+        if not dead and actor.speedMultiplier ~= nil and actor.speedMultiplier > 0 then
+            savedPlayerSpeed = actor.speedMultiplier
+        end
+    end
+end
+
+-- Bots ----------------------------------------------------------------------
+
+local function findBotIndex(actor)
+    for i = 1, #botActors do
+        if botActors[i] == actor then
+            return i
+        end
+    end
+    return nil
+end
+
+local function restoreAllBots()
+    for i = 1, #botActors do
+        restoreActorSpeed(botActors[i], botOriginalSpeed[i])
+    end
+    botActors = {}
+    botOriginalSpeed = {}
+end
+
+local function updateBots(dt)
+    if not affectBots then
+        return
+    end
+
+    local actors = ActorManager.actors
+    if actors == nil then
+        return
+    end
+
+    -- Pass 1: mark which tracked bots are still swimming.
+    local stillSwimming = {}
+    for i = 1, #botActors do
+        stillSwimming[i] = false
+    end
+
+    for _, actor in ipairs(actors) do
+        if actor ~= nil and actor.isBot == true then
+            local index = findBotIndex(actor)
+            local swimming = (actor.isSwimming == true) and (actor.isDead ~= true)
+
+            if swimming then
+                if index == nil then
+                    local base = actor.speedMultiplier
+                    if base == nil or base <= 0 then
+                        base = 1.0
+                    end
+                    botActors[#botActors + 1] = actor
+                    botOriginalSpeed[#botOriginalSpeed + 1] = base
+                    index = #botActors
+                    stillSwimming[index] = true
+                else
+                    stillSwimming[index] = true
+                end
+
+                local target = botOriginalSpeed[index] * multiplier
+                if transitionSpeed > 0 and dt > 0 then
+                    actor.speedMultiplier = Mathf.Lerp(actor.speedMultiplier, target, Mathf.Clamp01(transitionSpeed * dt))
+                else
+                    actor.speedMultiplier = target
+                end
+            end
+        end
+    end
+
+    -- Pass 2: drop tracked bots that are gone or no longer swimming.
+    local newActors = {}
+    local newSpeeds = {}
+    for i = 1, #botActors do
+        if stillSwimming[i] then
+            newActors[#newActors + 1] = botActors[i]
+            newSpeeds[#newSpeeds + 1] = botOriginalSpeed[i]
+        else
+            -- Restore bots that left water, died or disappeared from actors.
+            restoreActorSpeed(botActors[i], botOriginalSpeed[i])
+        end
+    end
+    botActors = newActors
+    botOriginalSpeed = newSpeeds
+end
+
+-- Lifecycle -----------------------------------------------------------------
+
+function SwimSpeedMultiplier:Start()
+    -- Wait for the mutator configuration to finish loading.
+    coroutine.yield(WaitForSeconds(0.2))
+    readConfig(self)
+
+    local actor = Player.actor
+    if actor ~= nil and actor.speedMultiplier ~= nil then
+        savedPlayerSpeed = actor.speedMultiplier
+    end
+end
+
+function SwimSpeedMultiplier:Update()
+    if not configReady then
+        return
+    end
+
+    local dt = Time.deltaTime
+
+    -- Optional hotkey: re-read the configuration without restarting the match.
+    if reloadKey ~= nil and reloadKey ~= "" and Input.GetKeyDown(reloadKey) then
+        restorePlayer()
+        restoreAllBots()
+        readConfig(self)
+        showMultiplierMessage()
+    end
+
+    -- Do not snap to the target when the game is paused.
+    if dt == nil or dt <= 0 then
+        return
+    end
+    updatePlayer(dt)
+    updateBots(dt)
+end
+
+function SwimSpeedMultiplier:OnEnable()
+    -- OnEnable also runs before Start; only reload after first initialization.
+    if configReady then
+        readConfig(self)
+    end
+end
+
+function SwimSpeedMultiplier:OnDisable()
+    restorePlayer()
+    restoreAllBots()
+end
+
+function SwimSpeedMultiplier:OnDestroy()
+    restorePlayer()
+    restoreAllBots()
+end

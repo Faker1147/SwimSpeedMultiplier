@@ -1,0 +1,3 @@
+# Preserve the tested Ravenscript source byte-for-byte (it ships with CRLF line endings).
+# Without this, core.autocrlf=true would silently normalize it to LF on commit.
+SwimSpeedMultiplier/SwimSpeedMultiplier.txt -text
